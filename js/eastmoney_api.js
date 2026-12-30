@@ -74,21 +74,36 @@ const EastMoneyAPI = {
     },
 
     /**
-     * JSONP请求封装
-     * 支持通过代理中转请求，解决直连东方财富API被拦截的问题
-     * 主代理失败自动切换备用代理，最后尝试直连
+     * 请求统一入口（2026-12-30）：无论是否走代理都用 fetch，取消 JSONP 分流
+     * 直连也复用节流/域名轮换/简单 UA/熔断策略，不再绕过保护直接发 <script>；
+     * 仅当 CORS 直连也被拦时才由 _fetchJson 兜底尝试 JSONP。
      * @param {string} url - 请求URL（不含callback参数）
      * @param {number} timeout - 超时时间(ms)
      * @returns {Promise<object>} 响应数据
      */
     _jsonp(url, timeout = 10000) {
-        // 通过代理时使用fetch+JSON解析，因为代理返回的是JSON而非JSONP
-        if (CONFIG.apiProxy) {
-            return this._fetchJson(url, timeout);
-        }
+        return this._fetchJson(url, timeout);
+    },
 
-        // 直连模式：使用传统JSONP
-        return this._jsonpDirect(url, timeout);
+    /**
+     * 获取有效代理列表（主代理 + 备用多代理，兼容旧 apiProxyBackup 单值字段）
+     * @returns {string[]} 代理基地址列表（已去空）
+     */
+    _getProxies() {
+        const backups = Array.isArray(CONFIG.apiProxyBackups) && CONFIG.apiProxyBackups.length
+            ? CONFIG.apiProxyBackups
+            : (CONFIG.apiProxyBackup ? [CONFIG.apiProxyBackup] : []);
+        return [CONFIG.apiProxy, ...backups].filter(Boolean);
+    },
+
+    /**
+     * 返回当前代理模式描述（供设置面板显示「当前模式」）
+     * @returns {string} 直连 / 代理(主) / 代理(主 + 备用N)
+     */
+    getProxyMode() {
+        if (!CONFIG.apiProxy) return '直连东财';
+        const proxies = this._getProxies();
+        return proxies.length > 1 ? `代理(主 + 备用${proxies.length - 1})` : '代理(主)';
     },
 
     /**
@@ -160,8 +175,9 @@ const EastMoneyAPI = {
     },
 
     /**
-     * 通过代理的fetch请求（节流 + 域名轮换 + 主备自动切换）
-     * 尝试顺序: 主代理 → 备用代理 → 直连；请求头用简单 UA、无 Referer（对齐后端已验证指纹）
+     * 通过 fetch 的通用请求（节流 + 域名轮换 + 主备多代理自动切换 + 直连/CORS兜底）
+     * 尝试顺序: 主代理 → 备用代理1..N → CORS直连 fetch → JSONP直连兜底
+     * 请求头用简单 UA、无 Referer（对齐后端已验证指纹）；配置了令牌时加 X-Proxy-Token
      * @param {string} url - 原始东方财富API URL
      * @param {number} timeout - 超时时间(ms)
      * @returns {Promise<object>} 响应数据
@@ -173,24 +189,31 @@ const EastMoneyAPI = {
                 throw new Error('API熔断中（近期全部失败，' + new Date(this._breakerUntil).toLocaleTimeString() + ' 后重试）');
             }
             const picked = this._pickHost(url);
-            const proxies = [CONFIG.apiProxy, CONFIG.apiProxyBackup].filter(Boolean);
+            const proxies = this._getProxies();
             let lastErr = null;
 
+            // 单次 fetch 封装：带超时与简单 UA（CORS 直连时无需自定义头，避免触发预检失败）
+            const doFetch = async (targetUrl, proxy) => {
+                const controller = new AbortController();
+                const timer = setTimeout(() => controller.abort(), timeout);
+                const headers = proxy
+                    ? { 'X-Override-User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
+                    : {};
+                if (proxy && CONFIG.apiProxyToken) headers['X-Proxy-Token'] = CONFIG.apiProxyToken;
+                try {
+                    const resp = await fetch(targetUrl, { signal: controller.signal, headers });
+                    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+                    return await resp.json();
+                } finally {
+                    clearTimeout(timer);
+                }
+            };
+
+            // 1. 依次尝试主代理 → 备用代理1..N（未勾选走代理时 proxies 为空，直接跳过进入直连）
             for (const proxy of proxies) {
                 try {
                     const proxyUrl = this._proxyUrl(picked.url, proxy);
-                    const controller = new AbortController();
-                    const timer = setTimeout(() => controller.abort(), timeout);
-
-                    // 简单 UA、无 Referer：对齐后端 em_client.py 已验证稳定指纹，避免触发东财风控
-                    const resp = await fetch(proxyUrl, {
-                        signal: controller.signal,
-                        headers: { 'X-Override-User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
-                    });
-                    clearTimeout(timer);
-
-                    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-                    const data = await resp.json();
+                    const data = await doFetch(proxyUrl, proxy);
                     console.log(`代理请求成功: ${proxy}`);
                     this._breakerUntil = 0;   // 成功即解除熔断
                     this._markHostResult(picked.host, true);
@@ -200,11 +223,21 @@ const EastMoneyAPI = {
                     lastErr = err;
                 }
             }
-            // 代理全失败：本域名记一次失败（触发域名轮换/冷却）
-            this._markHostResult(picked.host, false);
+            if (proxies.length) this._markHostResult(picked.host, false);
 
-            // 所有代理都失败，尝试直连
-            console.warn('所有代理均失败，尝试直连东方财富API');
+            // 2. CORS 直连 fetch（push2delay 有 Access-Control-Allow-Origin: *，浏览器可直接读）
+            console.warn(proxies.length ? '所有代理均失败，尝试 CORS 直连' : '直连模式：CORS fetch 东方财富API');
+            try {
+                const data = await doFetch(picked.url, null);
+                this._breakerUntil = 0;   // 成功即解除熔断
+                this._markHostResult(picked.host, true);
+                return data;
+            } catch (err) {
+                console.warn(`CORS 直连失败 ${picked.host}: ${err.message}`);
+                lastErr = err;
+            }
+
+            // 3. JSONP 直连兜底（CORS 头缺失或被拦时最后尝试）
             try {
                 const data = await this._jsonpDirect(picked.url, timeout);
                 this._breakerUntil = 0;   // 成功即解除熔断

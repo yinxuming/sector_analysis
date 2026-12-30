@@ -21,7 +21,10 @@
     // 2026-12-30 当日实时刷新代理设置：存储 key 与默认代理（与 config.js 对齐，避免硬编码重复）
     const PROXY_SETTINGS_KEY = 'sector_realtime_proxy_cfg';
     const DEFAULT_API_PROXY = (typeof CONFIG !== 'undefined' && CONFIG.apiProxy) ? CONFIG.apiProxy : 'https://vercel-proxy-p.vercel.app';
-    const DEFAULT_API_PROXY_BACKUP = (typeof CONFIG !== 'undefined' && CONFIG.apiProxyBackup) ? CONFIG.apiProxyBackup : null;
+    const DEFAULT_API_PROXY_BACKUPS = (typeof CONFIG !== 'undefined' && Array.isArray(CONFIG.apiProxyBackups))
+        ? CONFIG.apiProxyBackups.slice()
+        : ((typeof CONFIG !== 'undefined' && CONFIG.apiProxyBackup) ? [CONFIG.apiProxyBackup] : []);
+    const DEFAULT_API_PROXY_TOKEN = (typeof CONFIG !== 'undefined' && CONFIG.apiProxyToken) ? CONFIG.apiProxyToken : '';
     const PROXY_TEST_TARGET = 'https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=100&po=1&np=1&fltt=2&invt=2&fid=f62&fs=m:90+t:2&fields=f12,f14,f3,f6,f62';
 
     /**
@@ -278,9 +281,11 @@
         document.getElementById('btnCloseSettings').addEventListener('click', function() {
             document.getElementById('settingsPanel').style.display = 'none';
         });
-        // 当日实时刷新走代理：开关与代理地址变更即持久化并同步 CONFIG.apiProxy
+        // 当日实时刷新走代理：开关、主代理、备用代理与令牌变更即持久化并同步 CONFIG
         document.getElementById('realtimeUseProxy').addEventListener('change', saveProxySettings);
         document.getElementById('settingProxyUrl').addEventListener('change', saveProxySettings);
+        document.getElementById('settingBackupProxy').addEventListener('change', saveProxySettings);
+        document.getElementById('settingProxyToken').addEventListener('change', saveProxySettings);
         document.getElementById('btnTestProxy').addEventListener('click', testProxyConnection);
 
         // 二级tab切换（板块资金 / 关注板块管理，状态持久化）
@@ -1089,111 +1094,154 @@
 
     /**
      * 当日实时刷新代理设置（2026-12-30，对齐 dailystock/#/settings 交互）
-     * 封装开关/代理地址的持久化、CONFIG.apiProxy 同步与连通性测试；
-     * CONFIG.apiProxy 是 EastMoneyAPI._jsonp/_fetchJson 的唯一总开关，仅影响当日实时东财请求，
+     * 封装开关/主代理/备用多代理/令牌的持久化、CONFIG 同步与连通性测试；
+     * CONFIG.apiProxy 是 EastMoneyAPI._fetchJson 的总开关，仅影响当日实时东财请求，
      * 历史日期读取 dataPath JSON 不受影响。
      */
     const ProxySettings = {
-        /** 读取设置面板开关与代理地址输入框 */
+        /** 读取设置面板开关、主代理、备用代理列表与令牌 */
         _readUI() {
             const cb = document.getElementById('realtimeUseProxy');
-            const input = document.getElementById('settingProxyUrl');
+            const primary = document.getElementById('settingProxyUrl');
+            const backup = document.getElementById('settingBackupProxy');
+            const token = document.getElementById('settingProxyToken');
+            const backupText = backup ? backup.value.trim() : '';
             return {
                 useProxy: cb ? cb.checked : true,
-                proxyUrl: input ? input.value.trim() : DEFAULT_API_PROXY
+                primaryUrl: primary ? primary.value.trim() : DEFAULT_API_PROXY,
+                backupUrls: backupText ? backupText.split('\n').map(u => u.trim()).filter(Boolean) : DEFAULT_API_PROXY_BACKUPS.slice(),
+                token: token ? token.value.trim() : DEFAULT_API_PROXY_TOKEN
             };
         },
 
-        /** 回填设置面板开关与代理地址输入框 */
-        _fillUI(useProxy, proxyUrl) {
+        /** 回填设置面板开关、主代理、备用代理列表与令牌 */
+        _fillUI(cfg) {
             const cb = document.getElementById('realtimeUseProxy');
-            const input = document.getElementById('settingProxyUrl');
-            if (cb) cb.checked = useProxy;
-            if (input) input.value = proxyUrl;
+            const primary = document.getElementById('settingProxyUrl');
+            const backup = document.getElementById('settingBackupProxy');
+            const token = document.getElementById('settingProxyToken');
+            if (cb) cb.checked = cfg.useProxy;
+            if (primary) primary.value = cfg.primaryUrl;
+            if (backup) backup.value = (cfg.backupUrls || []).join('\n');
+            if (token) token.value = cfg.token || '';
         },
 
         /**
          * 应用代理配置到全局 CONFIG 并重置熔断，使新配置立即生效
-         * 勾选走代理：CONFIG.apiProxy 设为编辑地址（留空回退默认代理），保留备用代理；
-         * 取消勾选：CONFIG.apiProxy / apiProxyBackup 置 null，EastMoneyAPI 走 JSONP 直连。
-         * @param {boolean} useProxy - 是否走代理
-         * @param {string} proxyUrl - 用户编辑的代理基地址（不含 /proxy?target=）
+         * 勾选走代理：CONFIG.apiProxy 设为主代理（留空回退默认）、apiProxyBackups 为备用列表、token 为令牌；
+         * 取消勾选：CONFIG.apiProxy/apiProxyBackups/apiProxyBackup/apiProxyToken 清空，EastMoneyAPI 走 CORS 直连。
+         * @param {Object} cfg - {useProxy, primaryUrl, backupUrls, token}
          */
-        apply(useProxy, proxyUrl) {
-            CONFIG.apiProxy = useProxy ? (proxyUrl || DEFAULT_API_PROXY) : null;
-            CONFIG.apiProxyBackup = useProxy ? DEFAULT_API_PROXY_BACKUP : null;
+        apply(cfg) {
+            CONFIG.apiProxy = cfg.useProxy ? (cfg.primaryUrl || DEFAULT_API_PROXY) : null;
+            CONFIG.apiProxyBackups = cfg.useProxy ? (cfg.backupUrls || []).slice() : [];
+            CONFIG.apiProxyBackup = cfg.useProxy && CONFIG.apiProxyBackups.length ? CONFIG.apiProxyBackups[0] : null;
+            CONFIG.apiProxyToken = cfg.useProxy ? (cfg.token || '') : '';
             if (window.EastMoneyAPI && window.EastMoneyAPI.resetCircuit) window.EastMoneyAPI.resetCircuit();
-            console.log(`当日实时刷新代理：${useProxy ? '走代理 ' + CONFIG.apiProxy : '直连东财'}`);
+            this._updateMode();
+            console.log(`当日实时刷新代理：${cfg.useProxy ? '走代理 ' + CONFIG.apiProxy + '（备用' + CONFIG.apiProxyBackups.length + '）' : 'CORS 直连东财'}`);
+        },
+
+        /** 更新设置面板「当前模式」显示 */
+        _updateMode() {
+            const el = document.getElementById('currentProxyMode');
+            if (!el) return;
+            el.textContent = window.EastMoneyAPI && window.EastMoneyAPI.getProxyMode
+                ? window.EastMoneyAPI.getProxyMode()
+                : (CONFIG.apiProxy ? '代理' : '直连');
         },
 
         /** 从 localStorage 恢复设置并同步 CONFIG；无历史配置时默认勾选走代理 */
         load() {
-            let useProxy = true, proxyUrl = DEFAULT_API_PROXY;
+            const cfg = {
+                useProxy: true,
+                primaryUrl: DEFAULT_API_PROXY,
+                backupUrls: DEFAULT_API_PROXY_BACKUPS.slice(),
+                token: DEFAULT_API_PROXY_TOKEN
+            };
             try {
                 const raw = localStorage.getItem(PROXY_SETTINGS_KEY);
                 if (raw) {
                     const saved = JSON.parse(raw);
-                    if (typeof saved.useProxy === 'boolean') useProxy = saved.useProxy;
-                    if (typeof saved.proxyUrl === 'string') proxyUrl = saved.proxyUrl;
+                    if (typeof saved.useProxy === 'boolean') cfg.useProxy = saved.useProxy;
+                    if (typeof saved.primaryUrl === 'string') cfg.primaryUrl = saved.primaryUrl;
+                    if (Array.isArray(saved.backupUrls)) cfg.backupUrls = saved.backupUrls;
+                    if (typeof saved.token === 'string') cfg.token = saved.token;
+                    // 兼容旧结构 {useProxy, proxyUrl} 升级：避免丢失用户已保存的主代理地址
+                    if (saved.proxyUrl && !saved.primaryUrl) cfg.primaryUrl = saved.proxyUrl;
                 }
             } catch (e) { /* localStorage 不可用或数据损坏时回退默认值 */ }
-            this._fillUI(useProxy, proxyUrl);
-            this.apply(useProxy, proxyUrl);
+            this._fillUI(cfg);
+            this.apply(cfg);
         },
 
         /** 保存设置面板当前值到 localStorage 并同步 CONFIG */
         save() {
-            const { useProxy, proxyUrl } = this._readUI();
+            const cfg = this._readUI();
             try {
-                localStorage.setItem(PROXY_SETTINGS_KEY, JSON.stringify({ useProxy, proxyUrl }));
+                localStorage.setItem(PROXY_SETTINGS_KEY, JSON.stringify(cfg));
             } catch (e) { /* 配额满时忽略，本次会话仍按内存值生效 */ }
-            this.apply(useProxy, proxyUrl);
+            this.apply(cfg);
         },
 
         /**
-         * 测试当前代理连通性：端到端请求东财 clist 接口，在设置面板显示结果
-         * 测试前先应用当前输入，确保测试的是用户正在编辑的代理地址。
+         * 测试单个代理连通性：端到端请求东财 clist 接口
+         * @param {string} proxy - 代理基地址
+         * @param {string} token - 代理令牌（可选）
+         * @returns {Promise<{ok:boolean, msg:string}>} 测试结果
+         */
+        async _testOne(proxy, token) {
+            const url = window.EastMoneyAPI && window.EastMoneyAPI._proxyUrl
+                ? window.EastMoneyAPI._proxyUrl(PROXY_TEST_TARGET, proxy)
+                : `${proxy}/proxy?target=${encodeURIComponent(PROXY_TEST_TARGET)}`;
+            const headers = { 'X-Override-User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' };
+            if (token) headers['X-Proxy-Token'] = token;
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 10000);
+            try {
+                const resp = await fetch(url, { signal: controller.signal, headers });
+                if (!resp.ok) throw new Error('HTTP ' + resp.status);
+                const data = await resp.json();
+                const count = data && data.data && data.data.diff
+                    ? (Array.isArray(data.data.diff) ? data.data.diff.length : Object.keys(data.data.diff).length)
+                    : 0;
+                if (data && data.rc === 0 && count > 0) return { ok: true, msg: `可用(${count}条)` };
+                return { ok: false, msg: `返回异常(rc=${data && data.rc})` };
+            } catch (err) {
+                return { ok: false, msg: err.name === 'AbortError' ? '超时' : err.message };
+            } finally {
+                clearTimeout(timer);
+            }
+        },
+
+        /**
+         * 测试全部代理连通性：逐个测试主代理 → 备用代理，在设置面板显示每条结果
+         * 测试前先应用当前输入，确保测试的是用户正在编辑的配置。
          */
         async test() {
-            const { useProxy, proxyUrl } = this._readUI();
+            const cfg = this._readUI();
             const textEl = document.getElementById('proxyTestText');
             const setText = (msg, color) => {
                 if (!textEl) return;
                 textEl.textContent = msg;
                 textEl.style.color = color || '#8b949e';
             };
-            if (!useProxy) {
-                setText('未勾选走代理（当前为直连模式）', '#8b949e');
+            this.apply(cfg);
+            if (!cfg.useProxy) {
+                setText('未勾选走代理（当前为 CORS 直连模式）', '#8b949e');
                 return;
             }
-            const proxy = proxyUrl || DEFAULT_API_PROXY;
-            this.apply(true, proxy);
+            const proxies = [cfg.primaryUrl || DEFAULT_API_PROXY, ...(cfg.backupUrls || [])];
             setText('测试中...', '#8b949e');
-            const url = window.EastMoneyAPI
-                ? window.EastMoneyAPI._proxyUrl(PROXY_TEST_TARGET, proxy)
-                : `${proxy}/proxy?target=${encodeURIComponent(PROXY_TEST_TARGET)}`;
-            const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), 10000);
-            try {
-                const resp = await fetch(url, {
-                    signal: controller.signal,
-                    headers: { 'X-Override-User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
-                });
-                clearTimeout(timer);
-                if (!resp.ok) throw new Error('HTTP ' + resp.status);
-                const data = await resp.json();
-                const count = data && data.data && data.data.diff
-                    ? (Array.isArray(data.data.diff) ? data.data.diff.length : Object.keys(data.data.diff).length)
-                    : 0;
-                if (data && data.rc === 0 && count > 0) {
-                    setText(`✓ 代理可用（返回 ${count} 条）`, '#3fb950');
-                } else {
-                    setText(`✗ 代理返回异常（rc=${data && data.rc}）`, '#f85149');
-                }
-            } catch (err) {
-                clearTimeout(timer);
-                setText(`✗ 代理不可用（${err.name === 'AbortError' ? '超时' : err.message}）`, '#f85149');
+            const results = [];
+            let allOk = true;
+            for (let i = 0; i < proxies.length; i++) {
+                const label = i === 0 ? '主代理' : `备用${i}`;
+                const r = await this._testOne(proxies[i], cfg.token);
+                if (!r.ok) allOk = false;
+                results.push(`${label}${r.ok ? '✓' : '✗'}${r.msg}`);
             }
+            setText(results.join('；'), allOk ? '#3fb950' : '#f85149');
         }
     };
 
