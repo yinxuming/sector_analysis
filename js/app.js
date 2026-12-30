@@ -18,6 +18,12 @@
     let isLoading = false;      // 数据加载中标志，防止自动刷新与手动刷新重叠
     let trendSelectedSectors = []; // 走势图选中的对比板块（最多5个）
 
+    // 2026-12-30 当日实时刷新代理设置：存储 key 与默认代理（与 config.js 对齐，避免硬编码重复）
+    const PROXY_SETTINGS_KEY = 'sector_realtime_proxy_cfg';
+    const DEFAULT_API_PROXY = (typeof CONFIG !== 'undefined' && CONFIG.apiProxy) ? CONFIG.apiProxy : 'https://vercel-proxy-p.vercel.app';
+    const DEFAULT_API_PROXY_BACKUP = (typeof CONFIG !== 'undefined' && CONFIG.apiProxyBackup) ? CONFIG.apiProxyBackup : null;
+    const PROXY_TEST_TARGET = 'https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=100&po=1&np=1&fltt=2&invt=2&fid=f62&fs=m:90+t:2&fields=f12,f14,f3,f6,f62';
+
     /**
      * 获取当前板块类型对应的typeKey
      * 'all' -> 'all', 'industry' -> 'industry', 'concept' -> 'concept'
@@ -96,6 +102,7 @@
 
     async function init() {
         bindEvents();
+        loadProxySettings();  // 恢复「当日实时刷新走代理」开关与代理地址到 CONFIG
         // 恢复二级tab选中态（板块资金 / 关注板块管理，默认板块资金）
         let savedTab = 'fund';
         try { savedTab = localStorage.getItem(SUBTAB_KEY) || 'fund'; } catch (e) { /* 忽略 */ }
@@ -271,6 +278,10 @@
         document.getElementById('btnCloseSettings').addEventListener('click', function() {
             document.getElementById('settingsPanel').style.display = 'none';
         });
+        // 当日实时刷新走代理：开关与代理地址变更即持久化并同步 CONFIG.apiProxy
+        document.getElementById('realtimeUseProxy').addEventListener('change', saveProxySettings);
+        document.getElementById('settingProxyUrl').addEventListener('change', saveProxySettings);
+        document.getElementById('btnTestProxy').addEventListener('click', testProxyConnection);
 
         // 二级tab切换（板块资金 / 关注板块管理，状态持久化）
         document.getElementById('subtabBar').addEventListener('click', function(e) {
@@ -1075,6 +1086,123 @@
         const panel = document.getElementById('settingsPanel');
         panel.style.display = panel.style.display === 'none' ? 'block' : 'none';
     }
+
+    /**
+     * 当日实时刷新代理设置（2026-12-30，对齐 dailystock/#/settings 交互）
+     * 封装开关/代理地址的持久化、CONFIG.apiProxy 同步与连通性测试；
+     * CONFIG.apiProxy 是 EastMoneyAPI._jsonp/_fetchJson 的唯一总开关，仅影响当日实时东财请求，
+     * 历史日期读取 dataPath JSON 不受影响。
+     */
+    const ProxySettings = {
+        /** 读取设置面板开关与代理地址输入框 */
+        _readUI() {
+            const cb = document.getElementById('realtimeUseProxy');
+            const input = document.getElementById('settingProxyUrl');
+            return {
+                useProxy: cb ? cb.checked : true,
+                proxyUrl: input ? input.value.trim() : DEFAULT_API_PROXY
+            };
+        },
+
+        /** 回填设置面板开关与代理地址输入框 */
+        _fillUI(useProxy, proxyUrl) {
+            const cb = document.getElementById('realtimeUseProxy');
+            const input = document.getElementById('settingProxyUrl');
+            if (cb) cb.checked = useProxy;
+            if (input) input.value = proxyUrl;
+        },
+
+        /**
+         * 应用代理配置到全局 CONFIG 并重置熔断，使新配置立即生效
+         * 勾选走代理：CONFIG.apiProxy 设为编辑地址（留空回退默认代理），保留备用代理；
+         * 取消勾选：CONFIG.apiProxy / apiProxyBackup 置 null，EastMoneyAPI 走 JSONP 直连。
+         * @param {boolean} useProxy - 是否走代理
+         * @param {string} proxyUrl - 用户编辑的代理基地址（不含 /proxy?target=）
+         */
+        apply(useProxy, proxyUrl) {
+            CONFIG.apiProxy = useProxy ? (proxyUrl || DEFAULT_API_PROXY) : null;
+            CONFIG.apiProxyBackup = useProxy ? DEFAULT_API_PROXY_BACKUP : null;
+            if (window.EastMoneyAPI && window.EastMoneyAPI.resetCircuit) window.EastMoneyAPI.resetCircuit();
+            console.log(`当日实时刷新代理：${useProxy ? '走代理 ' + CONFIG.apiProxy : '直连东财'}`);
+        },
+
+        /** 从 localStorage 恢复设置并同步 CONFIG；无历史配置时默认勾选走代理 */
+        load() {
+            let useProxy = true, proxyUrl = DEFAULT_API_PROXY;
+            try {
+                const raw = localStorage.getItem(PROXY_SETTINGS_KEY);
+                if (raw) {
+                    const saved = JSON.parse(raw);
+                    if (typeof saved.useProxy === 'boolean') useProxy = saved.useProxy;
+                    if (typeof saved.proxyUrl === 'string') proxyUrl = saved.proxyUrl;
+                }
+            } catch (e) { /* localStorage 不可用或数据损坏时回退默认值 */ }
+            this._fillUI(useProxy, proxyUrl);
+            this.apply(useProxy, proxyUrl);
+        },
+
+        /** 保存设置面板当前值到 localStorage 并同步 CONFIG */
+        save() {
+            const { useProxy, proxyUrl } = this._readUI();
+            try {
+                localStorage.setItem(PROXY_SETTINGS_KEY, JSON.stringify({ useProxy, proxyUrl }));
+            } catch (e) { /* 配额满时忽略，本次会话仍按内存值生效 */ }
+            this.apply(useProxy, proxyUrl);
+        },
+
+        /**
+         * 测试当前代理连通性：端到端请求东财 clist 接口，在设置面板显示结果
+         * 测试前先应用当前输入，确保测试的是用户正在编辑的代理地址。
+         */
+        async test() {
+            const { useProxy, proxyUrl } = this._readUI();
+            const textEl = document.getElementById('proxyTestText');
+            const setText = (msg, color) => {
+                if (!textEl) return;
+                textEl.textContent = msg;
+                textEl.style.color = color || '#8b949e';
+            };
+            if (!useProxy) {
+                setText('未勾选走代理（当前为直连模式）', '#8b949e');
+                return;
+            }
+            const proxy = proxyUrl || DEFAULT_API_PROXY;
+            this.apply(true, proxy);
+            setText('测试中...', '#8b949e');
+            const url = window.EastMoneyAPI
+                ? window.EastMoneyAPI._proxyUrl(PROXY_TEST_TARGET, proxy)
+                : `${proxy}/proxy?target=${encodeURIComponent(PROXY_TEST_TARGET)}`;
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 10000);
+            try {
+                const resp = await fetch(url, {
+                    signal: controller.signal,
+                    headers: { 'X-Override-User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
+                });
+                clearTimeout(timer);
+                if (!resp.ok) throw new Error('HTTP ' + resp.status);
+                const data = await resp.json();
+                const count = data && data.data && data.data.diff
+                    ? (Array.isArray(data.data.diff) ? data.data.diff.length : Object.keys(data.data.diff).length)
+                    : 0;
+                if (data && data.rc === 0 && count > 0) {
+                    setText(`✓ 代理可用（返回 ${count} 条）`, '#3fb950');
+                } else {
+                    setText(`✗ 代理返回异常（rc=${data && data.rc}）`, '#f85149');
+                }
+            } catch (err) {
+                clearTimeout(timer);
+                setText(`✗ 代理不可用（${err.name === 'AbortError' ? '超时' : err.message}）`, '#f85149');
+            }
+        }
+    };
+
+    /** 恢复代理设置（init 调用） */
+    function loadProxySettings() { ProxySettings.load(); }
+    /** 保存代理设置（开关/地址 change 事件调用） */
+    function saveProxySettings() { ProxySettings.save(); }
+    /** 测试代理连通性（测试按钮 click 事件调用） */
+    function testProxyConnection() { return ProxySettings.test(); }
 
     /** 当前视图的数据身份（图表类型+指标+日期+板块类型），用于判断内存数据是否可复用 */
     function getCurrentDataKey() {
