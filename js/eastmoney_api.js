@@ -640,20 +640,25 @@ const EastMoneyAPI = {
         const flowData = await this.fetchBatchSectorFlow(codes, 240, 1, cache);
         this._savePointsCache(cache);
 
-        // 3. 构建时间轴（取第一个有数据的板块的时间序列）
+        // 3. 构建全局时间轴：取所有板块时间点的并集并升序排列（2026-12-30 修复）
+        // 不能只取第一个有数据板块的 times：收盘后部分板块可能因限流失败退回当日增量缓存的
+        // 上午短序列，若以首个板块为准，即使其余板块已拿到 15:00 完整数据，全局曲线仍停在上午。
+        // 并集保证只要任一板块拿到最新时间点，整张图就能覆盖到最新；缺失点按 null 对齐。
         // 同时校验数据日期：开市前调用东方财富API会返回上一交易日的数据，
         // 此时不应当作今日数据展示，需返回null让前端显示"暂无分时数据"
-        let times = [];
+        const timeSet = new Set();
         let flowDate = null;
         for (const code of codes) {
             const flows = flowData[code] || [];
-            if (flows.length > 0) {
-                times = flows.map(f => f.timeShort);
+            for (const f of flows) {
+                if (f.timeShort) timeSet.add(f.timeShort);
+            }
+            if (!flowDate && flows.length > 0) {
                 // flow.time格式为"2026-07-01 14:51"，提取日期部分
                 flowDate = (flows[0].time || '').split(' ')[0] || null;
-                break;
             }
         }
+        const times = Array.from(timeSet).sort();
 
         if (times.length === 0) return null;
 
