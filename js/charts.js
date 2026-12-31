@@ -357,6 +357,8 @@ const ChartRender = {
             const pctColor = changePct >= 0 ? '#f85149' : '#3fb950';
             const isMatched = trendMatch[index];
             const dimColor = '#484f58';
+            // 2026-12-31：板块后半段为延续值（请求失败）时在末端标签标注「⚠截至HH:mm」，避免误导
+            const staleTag = sector.data_until ? `{stale|⚠截至${sector.data_until}}` : '';
             const labelColors = isMatched ? {
                 name: '#e6edf3',
                 pct: pctColor,
@@ -390,7 +392,8 @@ const ChartRender = {
                             `{name|${sector.name}}`,
                             `{pct|(${pctStr})}: `,
                             `{val|${valStr}亿} `,
-                            `{turnover|${turnoverYi.toFixed(1)}亿}`
+                            `{turnover|${turnoverYi.toFixed(1)}亿}`,
+                            staleTag
                         ].join(''),
                         fontSize: 10,
                         fontWeight: 'normal',
@@ -398,7 +401,8 @@ const ChartRender = {
                             name: { color: labelColors.name, fontSize: 10, fontWeight: 'normal' },
                             pct: { color: labelColors.pct, fontSize: 10, fontWeight: 'normal' },
                             val: { color: labelColors.val, fontSize: 10, fontWeight: 'normal' },
-                            turnover: { color: labelColors.turnover, fontSize: 10, fontWeight: 'normal' }
+                            turnover: { color: labelColors.turnover, fontSize: 10, fontWeight: 'normal' },
+                            stale: { color: isMatched ? '#d29922' : dimColor, fontSize: 10, fontWeight: 'normal' }
                         },
                         offset: [0, labelOffsets[index]]
                     },

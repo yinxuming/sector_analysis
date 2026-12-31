@@ -16,6 +16,7 @@
     let lastLoadedKey = '';
     let intradayRefreshTimer = null;  // 分时图自动刷新定时器
     let isLoading = false;      // 数据加载中标志，防止自动刷新与手动刷新重叠
+    let pendingRefresh = false; // 加载中被挂起的刷新标记，加载结束后立即补刷（2026-12-31）
     let trendSelectedSectors = []; // 走势图选中的对比板块（最多5个）
 
     // 2026-12-30 当日实时刷新代理设置：存储 key 与默认代理（与 config.js 对齐，避免硬编码重复）
@@ -1288,11 +1289,19 @@
      * "全部"模式下分别获取行业和概念数据后合并
      * @param {boolean} preserveOldChart - 是否保留旧图表直到新数据就绪（用于页面可见性刷新，避免空白）
      */
+    /**
+     * 加载数据并渲染（2026-12-31 刷新挂起）
+     * 加载中触发的刷新不再直接丢弃，而是标记 pendingRefresh，当前加载结束后立即补刷一次，
+     * 保证自动刷新/手动刷新不会因一次长加载而全部丢失（原先 2 分钟加载期间 30s 刷新全被跳过）。
+     * @param {boolean} preserveOldChart - 是否保留旧图表直到新数据渲染
+     * @returns {Promise<boolean>} 是否真正发起了本次加载
+     */
     async function loadData(preserveOldChart = false) {
         // 防止自动刷新与手动刷新重叠
         if (isLoading) {
-            console.log('数据正在加载中，跳过本次刷新');
-            return;
+            pendingRefresh = true;
+            console.debug('数据正在加载中，本次刷新已挂起，加载结束后立即补刷');
+            return false;
         }
         isLoading = true;
         // 记录刷新时间
@@ -1342,6 +1351,12 @@
             }
         } finally {
             isLoading = false;
+            // 加载期间有刷新被挂起：立即补刷一次，保证最新数据不漏（避免长加载吞掉刷新）
+            if (pendingRefresh) {
+                pendingRefresh = false;
+                console.log('加载结束，执行挂起的补刷');
+                loadData(true);
+            }
         }
     }
 
