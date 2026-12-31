@@ -127,6 +127,7 @@ const EastMoneyAPI = {
     resetCircuit() {
         this._breakerUntil = 0;
         this._halfOpenProbeAt = 0;
+        this._kindBreaker = Object.create(null);   // 接口级熔断状态（clist / kline 各自隔离）
         this._hostFails = Object.create(null);
         this._hostCooldown = Object.create(null);
         this._pathHealth = Object.create(null);
@@ -244,12 +245,20 @@ const EastMoneyAPI = {
      * @param {boolean} ok - 本次是否成功
      */
     _markHostResult(host, ok) {
-        if (ok) { this._hostFails[host] = 0; return; }
+        if (ok) {
+            this._hostFails[host] = 0;
+            this._hostCooldown[host] = 0;   // 成功即解除该域名冷却
+            return;
+        }
         const fails = (this._hostFails[host] || 0) + 1;
         this._hostFails[host] = fails;
         if (fails >= this.EM_BREAK_THRESHOLD) {
-            this._hostCooldown[host] = Date.now() + this.EM_COOLDOWN_MS;
-            console.warn(`东财域名熔断(${host} 冷却${this.EM_COOLDOWN_MS / 1000}s)：连续失败${fails}次`);
+            const now = Date.now();
+            const prev = this._hostCooldown[host] || 0;
+            this._hostCooldown[host] = now + this.EM_COOLDOWN_MS;
+            // 日志降噪：冷却期内重复失败只记 debug，避免每次失败都 warn 刷屏
+            const msg = `东财域名熔断(${host} 冷却${this.EM_COOLDOWN_MS / 1000}s)：连续失败${fails}次`;
+            if (now >= prev) console.warn(msg); else console.debug(msg + '（冷却期内）');
         }
     },
 
@@ -263,33 +272,83 @@ const EastMoneyAPI = {
      * @param {number} timeout - 超时时间(ms)
      * @returns {Promise<object>} 响应数据
      */
+    /** 接口类型（熔断隔离维度）：kline 与 clist 各自独立熔断，clist 失败不再拖死 kline */
+    _apiKind(url) {
+        return url && url.indexOf('/fflow/kline/get') >= 0 ? 'kline' : 'clist';
+    },
+
+    /** 取某接口类型的熔断状态（缺省创建），结构 {until, probeAt} */
+    _kindBreakerState(kind) {
+        const map = this._kindBreaker || (this._kindBreaker = Object.create(null));
+        return map[kind] || (map[kind] = { until: 0, probeAt: 0 });
+    },
+
     /**
-     * 是否处于熔断拒绝期：熔断期内每 EM_BREAKER_MS 放行 1 个探测请求（半开），其余快速拒绝
+     * 是否处于熔断拒绝期：按接口类型隔离，熔断期内每 EM_BREAKER_MS 放行 1 个探测请求（半开）
+     * @param {string} kind - clist / kline
      * @returns {boolean} true 表示本次请求应被拒绝
      */
-    _isBreakerHold() {
+    _isBreakerHold(kind) {
+        const st = this._kindBreakerState(kind);
         const now = Date.now();
-        if (now >= (this._breakerUntil || 0)) return false;
-        if (now >= (this._halfOpenProbeAt || 0)) {
-            this._halfOpenProbeAt = now + this._BREAKER_MS;   // 放行一个探测，下一个探测需再等一个周期
+        if (now >= (st.until || 0)) return false;
+        if (now >= (st.probeAt || 0)) {
+            st.probeAt = now + this._BREAKER_MS;   // 放行一个探测，下一个探测需再等一个周期
             return false;
         }
         return true;
     },
 
     /** 构造熔断拒绝错误（emBreaker 标记供批量层识别，不计入早停） */
-    _breakerError() {
-        const err = new Error('API熔断中（' + new Date(this._breakerUntil).toLocaleTimeString() + ' 后重试）');
+    _breakerError(kind) {
+        const st = this._kindBreakerState(kind);
+        const err = new Error('API熔断中（' + new Date(st.until).toLocaleTimeString() + ' 后重试）');
         err.emBreaker = true;
         return err;
     },
 
+    /** 解除某接口类型的熔断（请求成功时调用） */
+    _clearBreaker(kind) {
+        const st = this._kindBreakerState(kind);
+        st.until = 0;
+        st.probeAt = 0;
+        this._breakerUntil = 0;
+        this._halfOpenProbeAt = 0;
+    },
+
+    /**
+     * 触发某接口类型的短熔断（全链路失败时调用）：重置半开探测窗口，同步旧字段保持兼容
+     * @param {string} kind - clist / kline
+     * @returns {boolean} 触发前是否已处于熔断（用于日志降噪：仅在「新进入熔断」时 warn）
+     */
+    _setBreaker(kind) {
+        const st = this._kindBreakerState(kind);
+        const now = Date.now();
+        const already = now < (st.until || 0);
+        st.until = now + this._BREAKER_MS;
+        st.probeAt = 0;
+        this._breakerUntil = st.until;     // 兼容旧字段（批量重试等待、resetCircuit）
+        this._halfOpenProbeAt = 0;
+        return already;
+    },
+
+    /**
+     * 某接口类型距离熔断解冻的剩余毫秒数（批量重试等待用，按接口隔离避免 clist 熔断拖慢 kline）
+     * @param {string} kind - clist / kline
+     * @returns {number} 剩余毫秒，未熔断为 0
+     */
+    _breakerRemaining(kind) {
+        const st = this._kindBreakerState(kind);
+        return Math.max(0, (st.until || 0) - Date.now());
+    },
+
     async _fetchJson(url, timeout = 15000) {
+        const kind = this._apiKind(url);
         // 熔断拒绝在进入节流队列之前快速失败：被拒绝的请求不占槽位、不等退避，避免整批白等几十秒
-        if (this._isBreakerHold()) throw this._breakerError();
+        if (this._isBreakerHold(kind)) throw this._breakerError(kind);
         return this._throttle(async () => {
             // 排队期间可能已进入熔断，槽位内再判一次
-            if (this._isBreakerHold()) throw this._breakerError();
+            if (this._isBreakerHold(kind)) throw this._breakerError(kind);
             const proxies = this._getProxies().filter(p => !this._isPathCooling('proxy:' + p));
             const direct = this._pickHost(url, true);
             const tryDirect = !this._isPathCooling('direct:' + direct.host);
@@ -320,7 +379,7 @@ const EastMoneyAPI = {
                     const proxyUrl = this._proxyUrl(picked.url, proxy);
                     const data = await doFetch(proxyUrl, proxy);
                     console.debug(`代理请求成功: ${proxy}`);
-                    this._onRequestOk('proxy:' + proxy, picked.host);
+                    this._onRequestOk('proxy:' + proxy, picked.host, kind);
                     return data;
                 } catch (err) {
                     console.debug(`代理请求失败 ${proxy}: ${err.message}`);
@@ -334,7 +393,7 @@ const EastMoneyAPI = {
                 try {
                     const data = await doFetch(direct.url, null);
                     console.debug(proxies.length ? '代理均失败，CORS 直连成功' : '直连模式：CORS fetch 成功');
-                    this._onRequestOk('direct:' + direct.host, direct.host);
+                    this._onRequestOk('direct:' + direct.host, direct.host, kind);
                     return data;
                 } catch (err) {
                     console.debug(`CORS 直连失败 ${direct.host}: ${err.message}`);
@@ -348,7 +407,7 @@ const EastMoneyAPI = {
             if (tryJsonp) {
                 try {
                     const data = await this._jsonpDirect(direct.url, timeout);
-                    this._onRequestOk('jsonp:' + direct.host, direct.host);
+                    this._onRequestOk('jsonp:' + direct.host, direct.host, kind);
                     return data;
                 } catch (err) {
                     console.debug(`JSONP 直连失败 ${direct.host}: ${err.message}`);
@@ -357,20 +416,25 @@ const EastMoneyAPI = {
                 }
             }
 
-            // 全链路失败：短熔断 + 指数退避（见 _breakerUntil / _markBackoff 注释）
-            this._breakerUntil = Date.now() + this._BREAKER_MS;
-            this._halfOpenProbeAt = 0;
+            // 全链路失败：按接口类型短熔断（clist/kline 互不牵连）+ 指数退避（见 _markBackoff）
+            const alreadyBroken = this._setBreaker(kind);
             this._markBackoff();
             if (proxies.length) this._markHostResult(this._pickHost(url).host, false);
-            console.warn(`东财API全链路失败，短熔断${this._BREAKER_MS / 1000}s后探测: ${lastErr ? lastErr.message : ''}`);
+            // 日志降噪：熔断期内重复失败（含半开探测失败）只记 debug，新进入熔断才 warn
+            const failMsg = `东财API[${kind}]全链路失败，短熔断${this._BREAKER_MS / 1000}s后探测: ${lastErr ? lastErr.message : ''}`;
+            if (alreadyBroken) console.debug(failMsg); else console.warn(failMsg);
             throw lastErr || new Error('东财API全链路失败');
         });
     },
 
-    /** 请求成功：解除熔断/退避，记录路径与域名健康 */
-    _onRequestOk(pathKey, host) {
-        this._breakerUntil = 0;
-        this._halfOpenProbeAt = 0;
+    /**
+     * 请求成功：解除该接口类型熔断（按 kind）+ 退避，记录路径与域名健康
+     * @param {string} pathKey - 路径键
+     * @param {string} host - 东财域名
+     * @param {string} [kind] - 接口类型 clist / kline
+     */
+    _onRequestOk(pathKey, host, kind) {
+        if (kind) this._clearBreaker(kind); else { this._breakerUntil = 0; this._halfOpenProbeAt = 0; }
         this._backoffUntil = 0;
         this._backoffStep = 0;
         this._markPathResult(pathKey, true);
@@ -546,14 +610,19 @@ const EastMoneyAPI = {
         let page = 1;
         const pageSize = 100;  // API每次最多返回100条
 
-        // 2026-12-31：逐页 try/catch，某页 502 不再丢弃已成功的前几页
+        // 2026-12-31：逐页 try/catch，某页 502 不再丢弃已成功的前几页；
+        // clist 熔断拒绝属保护机制（clist 独立冷却，不影响 kline），降为 debug 且立即停止翻页
         while (true) {
             const url = `https://push2delay.eastmoney.com/api/qt/clist/get?pn=${page}&pz=${pageSize}&po=1&np=1&fltt=2&invt=2&fid=f62&fs=${fs}&fields=f12,f14,f3,f6,f62`;
             let resp;
             try {
                 resp = await this._jsonp(url);
             } catch (err) {
-                console.warn(`板块列表第${page}页获取失败，保留已获取${allSectors.length}条: ${err.message}`);
+                if (err && err.emBreaker) {
+                    console.debug(`板块列表被clist熔断拒绝，保留已获取${allSectors.length}条`);
+                } else {
+                    console.warn(`板块列表第${page}页获取失败，保留已获取${allSectors.length}条: ${err.message}`);
+                }
                 break;
             }
 
@@ -587,12 +656,15 @@ const EastMoneyAPI = {
         }
 
         // 缓存映射（同时回填 _localCodeMap，供已选板块模式复用、避免重复 clist）
-        this._sectorCodeMap[sectorType] = codeMap;
-        const localMap = Object.create(null);
-        allSectors.forEach(s => {
-            localMap[s.name] = { code: s.code, changePct: s.changePct || 0, turnoverYi: s.turnoverYi || 0 };
-        });
-        this._localCodeMap[sectorType] = localMap;
+        // 一条都没拿到（clist 熔断/限流）时保留原有映射，不用空映射覆盖导致已选板块模式失效
+        if (allSectors.length > 0) {
+            this._sectorCodeMap[sectorType] = codeMap;
+            const localMap = Object.create(null);
+            allSectors.forEach(s => {
+                localMap[s.name] = { code: s.code, changePct: s.changePct || 0, turnoverYi: s.turnoverYi || 0 };
+            });
+            this._localCodeMap[sectorType] = localMap;
+        }
         console.log(`获取板块列表: ${allSectors.length}个 (${sectorType})`);
         return allSectors;
     },
@@ -716,8 +788,9 @@ const EastMoneyAPI = {
         for (let round = 0; round < retryRounds && !aborted; round++) {
             const retryCodes = [...status.failed, ...status.rejected].filter(c => sectorCodes.includes(c));
             if (!retryCodes.length) break;
-            const waitMs = (this._breakerUntil || 0) - Date.now();
-            if (waitMs > 0) await new Promise(r => setTimeout(r, Math.min(waitMs, this._BREAKER_MS)));
+            // 只等待 kline 接口自身的熔断解冻（clist 熔断不影响分时拉取）
+            const waitMs = Math.min(this._breakerRemaining('kline'), this._BREAKER_MS);
+            if (waitMs > 0) await new Promise(r => setTimeout(r, waitMs));
             status.failed.clear();
             status.rejected.clear();
             failStreak = 0;
