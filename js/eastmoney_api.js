@@ -47,13 +47,17 @@ const EastMoneyAPI = {
     // 请求间退避、连续失败早停」可稳定产出 240 点分时，前端对齐同一策略。
     // 2026-12-31：串行 3s 改为「并发 2 槽 + 最小间隔 1s + 失败指数退避」，首次全量拉取从 2 分钟降至约 30s；
     // 域名冷却 300s 缩短为 60s，避免一次限流把直连域名冻结 5 分钟。
+    // 2026-12-31 补充：clist 分页原与 kline 共用 1s 间隔，实测第 4 页（前 3 页各 1s 间隔）易 502，
+    // 故 clist 单独放宽（默认 1.5s，kline 仍 1s）；该间隔可在「设置」面板调整并持久化（setClistDelayMs）。
     EM_HEADERS: { 'X-Override-User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
     EM_HOSTS_CLIST: ['https://push2.eastmoney.com', 'https://push2delay.eastmoney.com'],
     EM_HOSTS_KLINE: ['https://push2delay.eastmoney.com', 'https://push2.eastmoney.com'],
     // CORS 直连 / JSONP 只用带 Access-Control-Allow-Origin 的 push2delay（push2 直连会被浏览器拦）
     EM_HOSTS_DIRECT: ['https://push2delay.eastmoney.com'],
     EM_CONCURRENCY: 2,            // 并发槽位数（流水线：一个等响应时另一个可发）
-    EM_RETRY_DELAY_MS: 1000,      // 相邻两次请求发出的最小间隔
+    EM_RETRY_DELAY_MS: 1000,      // 相邻两次请求发出的最小间隔（kline 等非 clist 请求）
+    EM_CLIST_DELAY_MS: 1500,      // clist 分页最小间隔（原 1s 第 4 页易 502，默认 1.5s，设置面板可调）
+    EM_CLIST_DELAY_MAX_MS: 10000, // clist 分页间隔可配置上限（防误填超大值卡死翻页）
     EM_BACKOFF_MS: 1000,          // 全链路失败后的基础退避（1s→2s→4s，上限 8s）
     EM_BACKOFF_MAX_MS: 8000,
     EM_BREAK_THRESHOLD: 3,        // 单域名连续失败阈值
@@ -121,6 +125,29 @@ const EastMoneyAPI = {
     },
 
     /**
+     * 设置 clist 分页请求最小间隔（供设置面板调用，立即生效）
+     * 非法/缺省值回退默认 1500ms；上限 EM_CLIST_DELAY_MAX_MS 防误填超大值卡死翻页
+     * @param {number} ms - 间隔毫秒数（0 表示不额外等待，仅测试用）
+     * @returns {number} 实际生效的间隔毫秒数
+     */
+    setClistDelayMs(ms) {
+        const n = Number(ms);
+        const v = Number.isFinite(n) && n >= 0
+            ? Math.min(Math.round(n), this.EM_CLIST_DELAY_MAX_MS)
+            : 1500;
+        this.EM_CLIST_DELAY_MS = v;
+        return v;
+    },
+
+    /**
+     * 读取当前 clist 分页间隔（供设置面板回填显示）
+     * @returns {number} 当前生效的 clist 分页间隔毫秒数
+     */
+    getClistDelayMs() {
+        return this.EM_CLIST_DELAY_MS;
+    },
+
+    /**
      * 重置全部熔断状态（手动刷新时调用）：短熔断 + 域名级冷却/失败计数 + 路径健康度 + 退避
      * 避免用户点「刷新数据」后仍被冷却挡住、拿不到当日实时数据
      */
@@ -150,12 +177,16 @@ const EastMoneyAPI = {
      * 最小间隔仍保证不会同时打多个请求到东财，兼顾速度与限流保护。
      * 用 Promise 链串行化而非单纯 sleep，使 Promise.all 与并发批次也依次排队。
      * @param {Function} fn - 实际发起请求的函数
+     * @param {string} [kind] - 接口类型 clist / kline，用于选择最小间隔（clist 分页间隔更大）
      * @returns {Promise<any>} 请求结果
      */
-    _throttle(fn) {
+    _throttle(fn, kind) {
+        const minGap = kind === 'clist' && this.EM_CLIST_DELAY_MS > 0
+            ? Math.max(this.EM_CLIST_DELAY_MS, this.EM_RETRY_DELAY_MS || 0)
+            : (this.EM_RETRY_DELAY_MS || 0);
         const task = this._acquireSlot().then(async () => {
             const wait = Math.max(
-                this.EM_RETRY_DELAY_MS - (Date.now() - (this._lastReqAt || 0)),
+                minGap - (Date.now() - (this._lastReqAt || 0)),
                 (this._backoffUntil || 0) - Date.now()
             );
             if (wait > 0) await new Promise(r => setTimeout(r, wait));
@@ -424,7 +455,7 @@ const EastMoneyAPI = {
             const failMsg = `东财API[${kind}]全链路失败，短熔断${this._BREAKER_MS / 1000}s后探测: ${lastErr ? lastErr.message : ''}`;
             if (alreadyBroken) console.debug(failMsg); else console.warn(failMsg);
             throw lastErr || new Error('东财API全链路失败');
-        });
+        }, kind);
     },
 
     /**

@@ -55,6 +55,10 @@ const CONFIG = {
     // 分时延迟可接受，需要实时数据用「获取完整分时」（该按钮会清缓存强制拉新）
     intradayCacheTTL: 300,
 
+    // 板块列表（clist）分页请求最小间隔（毫秒，2026-12-31 新增）
+    // 原与 kline 共用 1s 间隔，实测第 4 页易 502；默认 1.5s，可在「设置」面板调整并持久化
+    clistDelayMs: 1500,
+
     // 默认配置
     defaults: {
         sectorType: 'concept',

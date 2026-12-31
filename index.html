@@ -135,6 +135,12 @@
                     <span class="settings-hint" id="proxyTestText"></span>
                     <span class="settings-hint">代理格式：代理基地址（不含 /proxy?target=），主代理留空则恢复默认</span>
                 </div>
+                <div class="settings-item">
+                    <label for="settingClistDelay">板块列表分页间隔：</label>
+                    <input type="number" id="settingClistDelay" value="1500" min="0" max="10000" step="100" style="width:80px;" title="clist 分页请求最小间隔（毫秒）" />
+                    <span style="color:#8b949e;font-size:12px;">毫秒</span>
+                    <span class="settings-hint">东方财富板块列表分页请求间隔，默认 1500ms；第 4 页易 502 时可调大（如 3000）</span>
+                </div>
             </div>
         </div>
 
@@ -201,10 +207,10 @@
         </div><!-- /subtabWatch -->
     </div>
 
-    <script src="js/config.js?v=20261230b"></script>
+    <script src="js/config.js?v=20261231b"></script>
     <script src="js/trading_calendar.js?v=20260718a"></script>
-    <script src="js/eastmoney_api.js?v=20261231a"></script>
+    <script src="js/eastmoney_api.js?v=20261231b"></script>
     <script src="js/charts.js?v=20261231a"></script>
-    <script src="js/app.js?v=20261231a"></script>
+    <script src="js/app.js?v=20261231b"></script>
 </body>
 </html>

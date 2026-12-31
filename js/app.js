@@ -27,6 +27,10 @@
         : ((typeof CONFIG !== 'undefined' && CONFIG.apiProxyBackup) ? [CONFIG.apiProxyBackup] : []);
     const DEFAULT_API_PROXY_TOKEN = (typeof CONFIG !== 'undefined' && CONFIG.apiProxyToken) ? CONFIG.apiProxyToken : '';
     const PROXY_TEST_TARGET = 'https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=100&po=1&np=1&fltt=2&invt=2&fid=f62&fs=m:90+t:2&fields=f12,f14,f3,f6,f62';
+    // 2026-12-31 clist 分页请求最小间隔（毫秒）：默认值与 config.js 对齐，设置面板可调并持久化
+    const DEFAULT_CLIST_DELAY_MS = (typeof CONFIG !== 'undefined' && typeof CONFIG.clistDelayMs === 'number')
+        ? CONFIG.clistDelayMs
+        : 1500;
 
     /**
      * 获取当前板块类型对应的typeKey
@@ -287,6 +291,7 @@
         document.getElementById('settingProxyUrl').addEventListener('change', saveProxySettings);
         document.getElementById('settingBackupProxy').addEventListener('change', saveProxySettings);
         document.getElementById('settingProxyToken').addEventListener('change', saveProxySettings);
+        document.getElementById('settingClistDelay').addEventListener('change', saveProxySettings);
         document.getElementById('btnTestProxy').addEventListener('click', testProxyConnection);
 
         // 二级tab切换（板块资金 / 关注板块管理，状态持久化）
@@ -1100,31 +1105,37 @@
      * 历史日期读取 dataPath JSON 不受影响。
      */
     const ProxySettings = {
-        /** 读取设置面板开关、主代理、备用代理列表与令牌 */
+        /** 读取设置面板开关、主代理、备用代理列表、令牌与 clist 分页间隔 */
         _readUI() {
             const cb = document.getElementById('realtimeUseProxy');
             const primary = document.getElementById('settingProxyUrl');
             const backup = document.getElementById('settingBackupProxy');
             const token = document.getElementById('settingProxyToken');
+            const delayEl = document.getElementById('settingClistDelay');
             const backupText = backup ? backup.value.trim() : '';
+            const delayRaw = delayEl ? String(delayEl.value).trim() : '';
+            const delayNum = Number(delayRaw);
             return {
                 useProxy: cb ? cb.checked : true,
                 primaryUrl: primary ? primary.value.trim() : DEFAULT_API_PROXY,
                 backupUrls: backupText ? backupText.split('\n').map(u => u.trim()).filter(Boolean) : DEFAULT_API_PROXY_BACKUPS.slice(),
-                token: token ? token.value.trim() : DEFAULT_API_PROXY_TOKEN
+                token: token ? token.value.trim() : DEFAULT_API_PROXY_TOKEN,
+                clistDelayMs: delayRaw !== '' && Number.isFinite(delayNum) && delayNum >= 0 ? Math.round(delayNum) : DEFAULT_CLIST_DELAY_MS
             };
         },
 
-        /** 回填设置面板开关、主代理、备用代理列表与令牌 */
+        /** 回填设置面板开关、主代理、备用代理列表、令牌与 clist 分页间隔 */
         _fillUI(cfg) {
             const cb = document.getElementById('realtimeUseProxy');
             const primary = document.getElementById('settingProxyUrl');
             const backup = document.getElementById('settingBackupProxy');
             const token = document.getElementById('settingProxyToken');
+            const delayEl = document.getElementById('settingClistDelay');
             if (cb) cb.checked = cfg.useProxy;
             if (primary) primary.value = cfg.primaryUrl;
             if (backup) backup.value = (cfg.backupUrls || []).join('\n');
             if (token) token.value = cfg.token || '';
+            if (delayEl) delayEl.value = String(cfg.clistDelayMs != null ? cfg.clistDelayMs : DEFAULT_CLIST_DELAY_MS);
         },
 
         /**
@@ -1138,9 +1149,14 @@
             CONFIG.apiProxyBackups = cfg.useProxy ? (cfg.backupUrls || []).slice() : [];
             CONFIG.apiProxyBackup = cfg.useProxy && CONFIG.apiProxyBackups.length ? CONFIG.apiProxyBackups[0] : null;
             CONFIG.apiProxyToken = cfg.useProxy ? (cfg.token || '') : '';
+            // clist 分页间隔：写入 CONFIG 并同步到 EastMoneyAPI（无该方法时仅写 CONFIG，兼容旧测试桩）
+            const delayMs = cfg.clistDelayMs != null ? cfg.clistDelayMs : DEFAULT_CLIST_DELAY_MS;
+            CONFIG.clistDelayMs = (window.EastMoneyAPI && window.EastMoneyAPI.setClistDelayMs)
+                ? window.EastMoneyAPI.setClistDelayMs(delayMs)
+                : delayMs;
             if (window.EastMoneyAPI && window.EastMoneyAPI.resetCircuit) window.EastMoneyAPI.resetCircuit();
             this._updateMode();
-            console.log(`当日实时刷新代理：${cfg.useProxy ? '走代理 ' + CONFIG.apiProxy + '（备用' + CONFIG.apiProxyBackups.length + '）' : 'CORS 直连东财'}`);
+            console.log(`当日实时刷新代理：${cfg.useProxy ? '走代理 ' + CONFIG.apiProxy + '（备用' + CONFIG.apiProxyBackups.length + '）' : 'CORS 直连东财'}；clist分页间隔${CONFIG.clistDelayMs}ms`);
         },
 
         /** 更新设置面板「当前模式」显示 */
@@ -1158,7 +1174,8 @@
                 useProxy: true,
                 primaryUrl: DEFAULT_API_PROXY,
                 backupUrls: DEFAULT_API_PROXY_BACKUPS.slice(),
-                token: DEFAULT_API_PROXY_TOKEN
+                token: DEFAULT_API_PROXY_TOKEN,
+                clistDelayMs: DEFAULT_CLIST_DELAY_MS
             };
             try {
                 const raw = localStorage.getItem(PROXY_SETTINGS_KEY);
@@ -1168,6 +1185,7 @@
                     if (typeof saved.primaryUrl === 'string') cfg.primaryUrl = saved.primaryUrl;
                     if (Array.isArray(saved.backupUrls)) cfg.backupUrls = saved.backupUrls;
                     if (typeof saved.token === 'string') cfg.token = saved.token;
+                    if (typeof saved.clistDelayMs === 'number' && saved.clistDelayMs >= 0) cfg.clistDelayMs = saved.clistDelayMs;
                     // 兼容旧结构 {useProxy, proxyUrl} 升级：避免丢失用户已保存的主代理地址
                     if (saved.proxyUrl && !saved.primaryUrl) cfg.primaryUrl = saved.proxyUrl;
                 }
